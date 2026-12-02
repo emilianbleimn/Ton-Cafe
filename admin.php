@@ -117,23 +117,41 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 $pers     = (int)($a['personen'] ?? 0);
 
                 /* Am Wochenende haengen die Plaetze am Zeitfenster.
-                   Hat die Anfrage schon eines, gilt genau dieses —
-                   wer vormittags wollte, soll nicht stillschweigend
-                   auf den Nachmittag wandern. Hat sie keines (sie kam
-                   von einem Werktag), wird das Fenster mit dem
-                   meisten Platz genommen und in der Meldung genannt.
-                   Ohne das landete die Anfrage in gar keinem Fenster
-                   und zaehlte nirgends mit.                       */
+                   Stand die Anfrage schon am Wochenende, gilt ihre
+                   Session weiter — wer vormittags wollte, soll nicht
+                   stillschweigend auf den Nachmittag wandern. Kam
+                   sie von einem Werktag, hatte sie noch keine; dann
+                   wird die mit dem meisten Platz genommen und in der
+                   Meldung genannt.                                */
                 $anfrage_ziel = in_array((int)date('w', strtotime($neu)), REQUEST_DAYS, true);
                 $block_neu    = null;
                 $zugeteilt    = false;
 
                 if ($anfrage_ziel) {
-                    $hat = (string)($a['wunschzeit'] ?? '');
-                    $kandidaten = in_array($hat, WOCHENEND_BLOECKE, true)
-                        ? [$hat]
-                        : WOCHENEND_BLOECKE;
-                    $zugeteilt   = !in_array($hat, WOCHENEND_BLOECKE, true);
+                    /* Welche Session gilt nach dem Umzug?
+
+                       1. Steht in der Anfrage schon ausdruecklich
+                          eine der beiden, bleibt genau die — eine
+                          getroffene Wahl wird nicht stillschweigend
+                          umgeworfen.
+                       2. Sonst, wenn die Anfrage vom Wochenende
+                          kommt: aus ihrem Text gelesen.
+                       3. Sonst (sie kam von einem Werktag und hatte
+                          nie eine): die mit dem meisten Platz, und
+                          das steht dann in der Meldung.           */
+                    $hat    = (string)($a['wunschzeit'] ?? '');
+                    $von_we = in_array((int)date('w', strtotime((string)($a['datum'] ?? 'now'))),
+                                       REQUEST_DAYS, true);
+                    if (in_array($hat, WOCHENEND_BLOECKE, true)) {
+                        $kandidaten = [$hat];
+                        $zugeteilt  = false;
+                    } elseif ($von_we) {
+                        $kandidaten = [block_zuordnen($hat)];
+                        $zugeteilt  = false;
+                    } else {
+                        $kandidaten = WOCHENEND_BLOECKE;
+                        $zugeteilt  = true;
+                    }
                     $bestes      = null;
                     $bestes_frei = -1;
                     foreach ($kandidaten as $blk) {
@@ -348,14 +366,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 $a     = $d['anfragen'][$treffer];
                 $datum = (string)($a['datum'] ?? '');
 
-                /* Am Wochenende gehoert ein Zeitfenster dazu, sonst
-                   zaehlt die Anfrage in keinem Fenster mit. Was schon
-                   gespeichert ist, bleibt erlaubt — sonst liessen sich
-                   aeltere Anfragen mit freier Wunschzeit gar nicht
-                   mehr bearbeiten. */
+                /* Am Wochenende gibt es nur die zwei Sessions —
+                   etwas anderes kann hier nicht gespeichert werden.
+                   Das Auswahlfeld bietet auch nichts anderes an;
+                   die Pruefung faengt ab, was daran vorbei kaeme. */
                 if (in_array((int)date('w', strtotime($datum)), REQUEST_DAYS, true)
-                    && !in_array($neu['wunschzeit'], WOCHENEND_BLOECKE, true)
-                    && $neu['wunschzeit'] !== (string)($a['wunschzeit'] ?? '')) {
+                    && !in_array($neu['wunschzeit'], WOCHENEND_BLOECKE, true)) {
                     return ['ok' => false, 'grund' => 'fenster'];
                 }
 
@@ -406,6 +422,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                     if ((string)$vorher !== (string)$v) { $geaendert[] = $k; }
                     $d['anfragen'][$treffer][$k] = $v;
                 }
+                /* Mit dem Speichern ist die Session bestaetigt — der
+                   Hinweis auf den alten Freitext darf verschwinden.
+                   Erst hier, damit ein abgebrochener Versuch ihn
+                   nicht stillschweigend entfernt. */
+                unset($d['anfragen'][$treffer]['wunschzeit_alt']);
+
                 if ($geaendert) {
                     $verlauf = $a['bearbeitet'] ?? [];
                     if (!is_array($verlauf)) { $verlauf = []; }
@@ -422,8 +444,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                     : 'Änderungen gespeichert. Denk daran, den Gästen Bescheid zu geben,'
                       . ' wenn es sie betrifft.';
             } elseif (($ergebnis['grund'] ?? '') === 'fenster') {
-                $hinweis = 'Am Wochenende gehört ein Zeitfenster dazu —'
-                         . ' sonst zählt die Anfrage bei den Plätzen nicht mit.'
+                $hinweis = 'Am Wochenende gibt es nur die beiden Sessions'
+                         . ' — bitte eine davon auswählen.'
                          . ' Es wurde nichts geändert.';
                 $_SESSION['bearb_id']    = $id;
                 $_SESSION['bearb_werte'] = $neu;
@@ -629,10 +651,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                          . ($h['personen'] === 1 ? 'Person' : 'Personen') . ' am '
                          . date('d.m.Y', strtotime($h['datum']))
                          . ($wochenende_tag
-                             ? ($h['wunschzeit'] !== ''
-                                 ? ', ' . $h['wunschzeit'] . '. In diesem Zeitfenster sind noch '
-                                   . $ergebnis['frei'] . ' Plätze frei.'
-                                 : ' (ohne Zeitfenster).')
+                             ? ', ' . $h['wunschzeit'] . '. In dieser Session sind noch '
+                               . $ergebnis['frei'] . ' Plätze frei.'
                              : '. An dem Tag sind noch ' . $ergebnis['frei'] . ' Plätze frei.');
             } else {
                 $hinweis = !empty($ergebnis['block'])
@@ -740,6 +760,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
   // sonst: weiter unten normal anzeigen, mit der Meldung von oben
 }
 
+/* ── Alte Freitexte einmalig zu Sessions machen ──
+   Am Wochenende gibt es nur die zwei festen Sessions. Anfragen aus
+   der Zeit davor tragen noch eine frei getippte Wunschzeit; die
+   wird hier in die passende Session umgeschrieben, der Originaltext
+   bleibt daneben stehen. Danach sitzt jede Person in genau einem
+   Fenster und die Zahlen gehen auf. Laeuft nur, solange es noch
+   etwas zu bereinigen gibt. */
+$bereinigt = 0;
+try {
+    $bereinigt = (int)mit_sperre(function (array &$d) {
+        return zeitfenster_bereinigen($d);
+    });
+} catch (Throwable $ex) {
+    $bereinigt = 0;   // Misslingt es, bleibt alles wie es war
+}
+
 /* ── Daten aufbereiten ── */
 $d     = daten_laden_sicher();
 
@@ -808,10 +844,10 @@ function google_termin_url(array $a): string {
     $zone = new DateTimeZone('Europe/Berlin');
     $wt   = (int)date('w', strtotime($datum));
     $fest = OPEN_HOURS[$wt] ?? null;
-    /* Am Wochenende steht die Zeit im gewaehlten Zeitfenster. */
-    if ($fest === null
-        && in_array((string)($a['wunschzeit'] ?? ''), WOCHENEND_BLOECKE, true)) {
-        $fest = (string)$a['wunschzeit'];
+    /* Am Wochenende steht die Zeit in der gewaehlten Session.
+       block_zuordnen() liest sie auch aus aelteren Freitexten. */
+    if ($fest === null && in_array($wt, REQUEST_DAYS, true)) {
+        $fest = block_zuordnen((string)($a['wunschzeit'] ?? ''));
     }
 
     if ($fest !== null && preg_match('/(\d{2}:\d{2}).*?(\d{2}:\d{2})/', $fest, $m)) {
@@ -1036,6 +1072,11 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
             align-items:baseline;flex-wrap:wrap;gap:.5rem;background:rgba(122,82,48,.07)}
   .tag-kopf strong{font-size:1.05rem;font-weight:600}
   .zaehler{font-size:.85rem;font-weight:600;color:#7a5230}
+  .wzeit.pruefen{color:#8a5a00;font-weight:600;}
+  .rechenfehler{display:inline-block;margin-left:.5rem;font-size:.7rem;
+    font-weight:700;color:#8a1c1c;background:#fde8e8;border-radius:4px;
+    padding:.1rem .4rem;}
+  .bf-klein.warn{color:#8a5a00;font-weight:600;}
   .ohne-fenster{display:inline-block;margin-left:.4rem;font-size:.68rem;
        font-weight:600;color:#a84c2a;border:1px solid rgba(168,76,42,.4);
        background:#f7e9e2;padding:.08rem .45rem;cursor:help}
@@ -1302,6 +1343,17 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
     <div class="hinweis"><?= $e($hinweis) ?></div>
   <?php endif; ?>
 
+  <?php /* Einmalige Meldung nach der Bereinigung alter Freitexte */
+  if ($bereinigt > 0): ?>
+    <div class="hinweis">
+      <?= $bereinigt ?> <?= $bereinigt === 1 ? 'ältere Anfrage wurde' : 'ältere Anfragen wurden' ?>
+      einer der beiden Sessions zugeordnet — bei <?= $bereinigt === 1 ? 'ihr' : 'ihnen' ?>
+      stand noch eine frei getippte Wunschzeit. Der ursprüngliche Text steht
+      bei der Anfrage dabei: bitte einmal durchschauen und über
+      „Bearbeiten“ speichern, dann verschwindet der Hinweis.
+    </div>
+  <?php endif; ?>
+
   <?php /* ── Suche ──
            Durchsucht beides auf einmal: die kommenden Tage oben und
            die vergangenen Anfragen unten. Es wird nichts nachgeladen,
@@ -1444,12 +1496,12 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
         <div class="bf">
           <label for="h-zeit">Zeitfenster</label>
           <select id="h-zeit" name="h_wunschzeit">
-            <option value=""<?= (string)$hw('wunschzeit', '') === '' ? ' selected' : '' ?>>— keines —</option>
-            <?php foreach (WOCHENEND_BLOECKE as $opt): ?>
-              <option value="<?= $e($opt) ?>"<?= $opt === (string)$hw('wunschzeit', '') ? ' selected' : '' ?>><?= $e($opt) ?></option>
+            <option value=""<?= (string)$hw('wunschzeit', '') === '' ? ' selected' : '' ?>>— keines (nur Mi/Do/Fr) —</option>
+            <?php foreach (WOCHENEND_BLOECKE as $i => $opt): ?>
+              <option value="<?= $e($opt) ?>"<?= $opt === (string)$hw('wunschzeit', '') ? ' selected' : '' ?>><?= $i + 1 ?>. Session · <?= $e($opt) ?></option>
             <?php endforeach; ?>
           </select>
-          <span class="bf-klein">nur am Wochenende — Samstag und Sonntag laufen in zwei Zeitfenstern</span>
+          <span class="bf-klein">Samstag und Sonntag laufen in zwei festen Sessions — eine davon muss es sein. An Mi/Do/Fr gelten die Öffnungszeiten.</span>
         </div>
 
         <div class="bf">
@@ -1530,15 +1582,21 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
               <?= $b_bel ?> / <?= MAX_PER_DAY ?><?= $b_bel >= MAX_PER_DAY ? ' VOLL' : '' ?>
             <?php endforeach; ?>
             <?= $manu > 0 ? ' (' . $manu . ' von Hand für den ganzen Tag)' : '' ?>
-            <?php /* Anfragen aus der Zeit vor den Zeitfenstern haben
-                     keines. Sie zaehlen bei den Fenstern oben NICHT
-                     mit — sonst saehe der Tag voll aus, obwohl in
-                     jedem Fenster noch Platz ist. Deshalb hier der
-                     Hinweis, damit sich das nachtragen laesst. */
-            $offen_fenster = ohne_fenster($d, $datum);
-            if ($offen_fenster > 0): ?>
-              <span class="ohne-fenster" title="Diese Personen sind in den Zahlen oben nicht enthalten, weil ihr Zeitfenster fehlt. Klapp die Anfrage auf, geh auf Bearbeiten und trage eines ein.">
-                + <?= $offen_fenster ?> ohne Zeitfenster
+            <?php /* Kontrollsumme: jede Person des Tages sitzt in
+                     genau einem der beiden Fenster. Stimmen die
+                     beiden Zahlen zusammen nicht mit den Personen
+                     des Tages ueberein, waere das ein Rechenfehler –
+                     dann steht es hier und faellt sofort auf. */
+            $summe_f = 0;
+            foreach (WOCHENEND_BLOECKE as $blk) { $summe_f += block_belegt($d, $datum, $blk); }
+            $soll = belegt($d, $datum)
+                  + (count(WOCHENEND_BLOECKE) - 1) * (int)($d['manuell'][$datum] ?? 0);
+            foreach (WOCHENEND_BLOECKE as $blk) {
+                $soll += (int)($d['manuell_block'][$datum][$blk] ?? 0);
+            }
+            if ($summe_f !== $soll): ?>
+              <span class="rechenfehler" title="Bitte Tatjana Bescheid geben – die Zahlen gehen nicht auf.">
+                ⚠ Zahlen prüfen
               </span>
             <?php endif; ?>
           <?php else: ?>
@@ -1586,6 +1644,7 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
                 (string)($a['telefon'] ?? ''), (string)($a['nachricht'] ?? ''),
                 (string)($a['angebot'] ?? ''), (string)($a['anlass'] ?? ''),
                 (string)($a['anlass_text'] ?? ''), (string)($a['wunschzeit'] ?? ''),
+                (string)($a['wunschzeit_alt'] ?? ''),
                 date('d.m.Y', $ts), date('Y-m-d', $ts), $wt_namen[$wt],
                 ($a['quelle'] ?? '') === 'hand' ? 'von hand' : '',
                 $stor ? 'storniert' : ($best ? 'bestätigt' : 'offen'),
@@ -1628,10 +1687,16 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
                 <div class="dz">
                   <span class="dl">Angebot</span>
                   <span class="ang"><?= $e($a['angebot'] ?? '—') ?></span>
-                  <?php /* Am Wochenende gibt es keine feste Zeit — dann steht
-                           hier, ab wann die Gaeste kommen moechten. */
-                  if (($a['wunschzeit'] ?? '') !== ''): ?>
-                    <br><span class="wzeit">Zeitfenster: <strong><?= $e($a['wunschzeit']) ?></strong></span>
+                  <?php /* Am Wochenende laeuft alles in zwei festen
+                           Sessions. Stand in der Anfrage urspruenglich
+                           ein frei getippter Text, steht er daneben –
+                           damit sich die Zuordnung pruefen laesst. */
+                  if (($a['wunschzeit'] ?? '') !== ''):
+                    $nr = array_search((string)$a['wunschzeit'], WOCHENEND_BLOECKE, true); ?>
+                    <br><span class="wzeit"><?= $nr !== false ? ($nr + 1) . '. Session' : 'Zeitfenster' ?>: <strong><?= $e($a['wunschzeit']) ?></strong></span>
+                    <?php if (($a['wunschzeit_alt'] ?? '') !== '' || array_key_exists('wunschzeit_alt', $a)): ?>
+                      <br><span class="wzeit pruefen">ursprünglich getippt: „<?= $e(($a['wunschzeit_alt'] ?? '') !== '' ? $a['wunschzeit_alt'] : 'nichts') ?>“ — bitte einmal prüfen</span>
+                    <?php endif; ?>
                   <?php endif; ?>
                   <?php /* Anlass — bei "Sonstiges" mit der kurzen Erklaerung */
                   if (($a['anlass'] ?? '') !== ''): ?>
@@ -1879,19 +1944,28 @@ Ich freue mich auf eine schöne kreative Zeit mit {$w['dativ']}!
                   <div class="bf">
                     <label for="<?= $rid ?>-b-zeit">Zeitfenster</label>
                     <?php
+                    /* Am Wochenende gibt es nur die zwei Sessions.
+                       Steht in der Anfrage noch ein frei getippter
+                       Text, ist die daraus gelesene Session
+                       vorausgewaehlt und der Originaltext steht
+                       darunter – zum Pruefen und Richtigstellen. */
                     $wz_jetzt = (string)$bv('wunschzeit', '');
-                    $wz_liste = WOCHENEND_BLOECKE;
-                    // Steht dort etwas anderes, geht es nicht verloren
-                    if ($wz_jetzt !== '' && !in_array($wz_jetzt, $wz_liste, true)) {
-                        $wz_liste[] = $wz_jetzt;
-                    } ?>
+                    $wz_we    = in_array((int)date('w', strtotime((string)($a['datum'] ?? 'now'))),
+                                         REQUEST_DAYS, true);
+                    $wz_wahl  = $wz_we ? block_zuordnen($wz_jetzt) : $wz_jetzt; ?>
                     <select id="<?= $rid ?>-b-zeit" name="b_wunschzeit">
-                      <option value=""<?= $wz_jetzt === '' ? ' selected' : '' ?>>— keines —</option>
-                      <?php foreach ($wz_liste as $opt): ?>
-                        <option value="<?= $e($opt) ?>"<?= $opt === $wz_jetzt ? ' selected' : '' ?>><?= $e($opt) ?></option>
+                      <?php if (!$wz_we): ?>
+                        <option value=""<?= $wz_wahl === '' ? ' selected' : '' ?>>— keines (Mi/Do/Fr) —</option>
+                      <?php endif; ?>
+                      <?php foreach (WOCHENEND_BLOECKE as $i => $opt): ?>
+                        <option value="<?= $e($opt) ?>"<?= $opt === $wz_wahl ? ' selected' : '' ?>><?= $i + 1 ?>. Session · <?= $e($opt) ?></option>
                       <?php endforeach; ?>
                     </select>
-                    <span class="bf-klein">nur am Wochenende — sonst gelten die Öffnungszeiten</span>
+                    <?php if ($wz_we && array_key_exists('wunschzeit_alt', $a)): ?>
+                      <span class="bf-klein warn">Ursprünglich getippt: <strong><?= $e(((string)($a['wunschzeit_alt'] ?? '')) !== '' ? (string)$a['wunschzeit_alt'] : 'nichts') ?></strong> — stimmt die Session? Speichern bestätigt sie.</span>
+                    <?php else: ?>
+                      <span class="bf-klein">nur am Wochenende — sonst gelten die Öffnungszeiten</span>
+                    <?php endif; ?>
                   </div>
 
                   <div class="bf weit">

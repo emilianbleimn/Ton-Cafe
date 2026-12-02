@@ -329,23 +329,15 @@ function block_belegt(array $d, string $datum, string $block, string $ausser = '
         // Eine bestimmte Anfrage aussen vor lassen (sie zieht gerade um)
         if ($ausser !== '' && (string)($a['id'] ?? '') === $ausser) { continue; }
 
-        /* Gezaehlt wird nur, wer wirklich in DIESEM Zeitfenster
-           sitzt.
-
-           Anfragen ohne bekanntes Zeitfenster — die aus der Zeit
-           vor den Bloecken, mit frei getippter Wunschzeit — zaehlen
-           hier NICHT mit. Sie wurden frueher in beiden Fenstern
-           mitgezaehlt, damit der Tag nicht doppelt vergeben wird.
-           Das war falsch gedacht: Dieselben Leute koennen nicht in
-           beiden Fenstern zugleich sitzen. Auf einem Samstag mit 23
-           solchen Personen meldeten beide Fenster "voll", obwohl in
-           jedem nur eine Handvoll sass — und die Website wies alle
-           weiteren Anfragen ab.
-
-           Sichtbar bleiben sie trotzdem: ohne_fenster() zaehlt sie,
-           und die Uebersicht weist darauf hin, damit sich das
-           Zeitfenster nachtragen laesst.                        */
-        if ((string)($a['wunschzeit'] ?? '') !== $block) { continue; }
+        /* Jede Anfrage an einem Wochenendtag gehoert in genau EIN
+           Zeitfenster – andere Zeiten gibt es nicht. Steht in der
+           Anfrage noch ein frei getippter Text aus der Zeit vor den
+           Bloecken ("ab 11 Uhr", "15 bis 18 Uhr"), liest
+           block_zuordnen() die gemeinte Session heraus. So sitzt
+           jede Person in genau einem Fenster, nie in beiden und nie
+           in keinem: die beiden Zahlen ergeben zusammen immer
+           genau die Personen des Tages.                          */
+        if (block_zuordnen((string)($a['wunschzeit'] ?? '')) !== $block) { continue; }
 
         $n += (int)($a['personen'] ?? 0);
     }
@@ -361,19 +353,105 @@ function block_frei(array $d, string $datum, string $block, string $ausser = '')
     return max(0, MAX_PER_DAY - block_belegt($d, $datum, $block, $ausser));
 }
 
-/** Personen an einem Wochenendtag ohne bekanntes Zeitfenster.
+/** Welche der beiden Sessions ist gemeint?
  *
- * Sie zählen bei den Zeitfenstern NICHT mit, weil niemand weiß, in
- * welches sie gehören. Die Übersicht weist darauf hin, damit sich
- * das Zeitfenster nachtragen lässt.
+ * Am Wochenende gibt es nur zwei feste Zeiten. Diese Funktion gibt
+ * für JEDE Eingabe genau eine davon zurück – nie einen leeren Wert.
+ * Damit kann keine Anfrage neben den Zahlen stehen.
+ *
+ * Erkannt wird:
+ *   - der gespeicherte Text selbst ("15:00 – 18:00 Uhr")
+ *   - frei getippte Zeiten aus der Zeit davor: "ab 11 Uhr",
+ *     "15 bis 18 Uhr", "16.30", "um 12", "11-14"
+ *   - Wörter wie "vormittags", "nachmittags", "abends"
+ *
+ * Maßgeblich ist die erste genannte Uhrzeit: bis 14 Uhr die erste
+ * Session, ab 15 Uhr die zweite. Steht gar keine Zeit da, wird die
+ * erste Session angenommen; die Übersicht zeigt solche Anfragen mit
+ * ihrem Originaltext an, damit sie sich prüfen lassen.
  */
-function ohne_fenster(array $d, string $datum): int {
+function block_zuordnen(string $wz): string {
+    $erste  = WOCHENEND_BLOECKE[0];
+    $zweite = WOCHENEND_BLOECKE[1] ?? WOCHENEND_BLOECKE[0];
+
+    // 1. Der gespeicherte Text selbst – der Normalfall
+    if (in_array($wz, WOCHENEND_BLOECKE, true)) { return $wz; }
+
+    $t = mb_strtolower(trim($wz));
+    if ($t === '') { return $erste; }
+
+    /* 2. Erste Uhrzeit im Text. Gesucht wird eine Zahl, die als
+          Stunde durchgeht (0–23) und nicht Teil einer längeren Zahl
+          ist. "16.30" liefert 16, "11-14" liefert 11.            */
+    if (preg_match_all('/\d{1,2}/', $t, $treffer)) {
+        foreach ($treffer[0] as $zahl) {
+            $h = (int)$zahl;
+            if ($h >= 0 && $h <= 23) {
+                return $h >= 15 ? $zweite : $erste;
+            }
+        }
+    }
+
+    /* 3. Ausgeschriebene Stunden. Geöffnet ist 11 bis 18 Uhr,
+          deshalb ist jede davon eindeutig: "vier" kann nur 16 Uhr
+          heißen, "halb vier" also 15:30 – zweite Session.       */
+    $woerter = [
+        'elf' => 11, 'zwölf' => 12, 'zwoelf' => 12, 'eins' => 13,
+        'zwei' => 14, 'drei' => 15, 'vier' => 16, 'fünf' => 17,
+        'fuenf' => 17, 'sechs' => 18,
+    ];
+    foreach ($woerter as $wort => $stunde) {
+        if (mb_strpos($t, $wort) !== false) {
+            return $stunde >= 15 ? $zweite : $erste;
+        }
+    }
+
+    // 4. Keine Zahl – dann auf die Tageszeit hören
+    foreach (['nachmittag', 'abend', 'spät', 'spaet'] as $w) {
+        if (mb_strpos($t, $w) !== false) { return $zweite; }
+    }
+
+    // 5. Nichts Verwertbares: erste Session, sichtbar gekennzeichnet
+    return $erste;
+}
+
+/** Steht in der Anfrage noch ein frei getippter Text statt einer
+ *  der beiden Sessions? Dann zeigt die Übersicht ihn mit an.      */
+function zeit_unklar(string $wz): bool {
+    return !in_array($wz, WOCHENEND_BLOECKE, true);
+}
+
+/** Einmalige Bereinigung: alte Freitexte zu Sessions machen.
+ *
+ * Früher konnte man am Wochenende eine Wunschzeit frei eintippen
+ * ("ab 11 Uhr"). Seit es die zwei festen Sessions gibt, passt das
+ * nicht mehr. Diese Funktion schreibt bei jeder Wochenend-Anfrage
+ * die zugehörige Session in die Daten und hebt den ursprünglich
+ * getippten Text in "wunschzeit_alt" auf — damit nichts verloren
+ * geht und sich in der Übersicht prüfen lässt, ob die Zuordnung
+ * stimmt.
+ *
+ * Gibt zurück, wie viele Anfragen geändert wurden (0 = alles war
+ * schon in Ordnung). Mehrfaches Aufrufen ändert nichts mehr.
+ */
+function zeitfenster_bereinigen(array &$d): int {
     $n = 0;
-    foreach ($d['anfragen'] as $a) {
-        if (($a['datum'] ?? '') !== $datum) { continue; }
-        if (($a['status'] ?? 'offen') === 'storniert') { continue; }
-        if (in_array((string)($a['wunschzeit'] ?? ''), WOCHENEND_BLOECKE, true)) { continue; }
-        $n += (int)($a['personen'] ?? 0);
+    foreach ($d['anfragen'] as $i => $a) {
+        $datum = (string)($a['datum'] ?? '');
+        $ts    = $datum !== '' ? strtotime($datum) : false;
+        if ($ts === false) { continue; }
+        // Nur Samstag und Sonntag haben Sessions
+        if (!in_array((int)date('w', $ts), REQUEST_DAYS, true)) { continue; }
+
+        $wz = (string)($a['wunschzeit'] ?? '');
+        if (!zeit_unklar($wz)) { continue; }   // steht schon richtig da
+
+        $d['anfragen'][$i]['wunschzeit'] = block_zuordnen($wz);
+        // Den Originaltext nur beim ersten Mal sichern
+        if (!array_key_exists('wunschzeit_alt', $a)) {
+            $d['anfragen'][$i]['wunschzeit_alt'] = $wz;
+        }
+        $n++;
     }
     return $n;
 }
